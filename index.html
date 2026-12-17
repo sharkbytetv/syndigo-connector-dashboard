@@ -151,7 +151,7 @@
 
 <header>
   <h1>Syndigo Connector Dashboard</h1>
-  <span style="font-size:10px;font-weight:600;color:#666;letter-spacing:0.08em">v2.13.4</span>
+  <span style="font-size:10px;font-weight:600;color:#666;letter-spacing:0.08em">v2.14.0</span>
   <div class="env-toggle">
     <button class="env-btn active-nonprod" id="envProd" onclick="setEnv('prod')">PROD</button>
     <button class="env-btn active-nonprod" id="envNonprod" onclick="setEnv('nonprod')">NONPROD</button>
@@ -246,6 +246,7 @@
           <th class="sortable" onclick="sortBy('internalId')">Product ID</th>
           <th class="sortable" onclick="sortBy('productName')">Product Name</th>
           <th class="sortable" onclick="sortBy('brand')">Brand</th>
+          <th class="sortable" onclick="sortBy('publishToEcom')" title="Publish to Ecom, as of the last product sync">Ecom</th>
           <th class="sortable" onclick="sortBy('entityUuid')">Entity UUID</th>
           <th class="sortable" onclick="sortBy('shopifyGid')">Shopify GID</th>
           <th class="th-pos" onclick="toggleDD('csMenu')">
@@ -289,7 +290,7 @@
         </tr>
       </thead>
       <tbody id="tableBody">
-        <tr><td colspan="10"><div class="empty-state"><h3>Loading…</h3></div></td></tr>
+        <tr><td colspan="11"><div class="empty-state"><h3>Loading…</h3></div></td></tr>
       </tbody>
     </table>
   </div>
@@ -315,6 +316,10 @@
   <label style="display:flex;align-items:center;gap:5px;font-size:12px;color:#666">
     Poll timeout (min)
     <input type="number" id="pollTimeoutInput" min="1" max="60" style="width:48px;padding:4px 6px;border:1px solid #ddd;border-radius:4px;font-size:12px" onchange="setPollTimeout(this.value)" title="How long to wait for a batch job to finish before giving up (1–60 minutes). Raise this if jobs complete in Syndigo but rows come back with no result." />
+  </label>
+  <label style="display:flex;align-items:center;gap:5px;font-size:12px;color:#666;font-weight:600;white-space:nowrap" title="On: only products with Publish to Ecom = true are pushed; the others in your selection are skipped. Off: every selected product is pushed. Turns back on when the page reloads.">
+    <input type="checkbox" id="ecomOnlyToggle" checked onchange="ecomOnly=this.checked" />
+    Publish to Ecom = true only
   </label>
   <button class="btn-primary" id="btnPublish" onclick="publishSelected()" disabled>Publish Selected (0)</button>
 </div>
@@ -352,6 +357,14 @@ let newEntityIds = new Set();
 let batchSize = Math.min(10, Math.max(1, parseInt(localStorage.getItem('syndigo_batch_size')) || 10));
 let concurrency = Math.min(15, Math.max(1, parseInt(localStorage.getItem('syndigo_concurrency')) || 15));
 let pollTimeoutMin = Math.min(60, Math.max(1, parseInt(localStorage.getItem('syndigo_poll_timeout')) || 10));
+// Product-level "Publish to Ecom". On by default and deliberately not remembered, so every page
+// load starts by pushing only products the business has approved for ecom.
+const ECOM_ATTR = 'thgpublishtoecom';
+let ecomOnly = true;
+const ecomFlag = entity => {
+  const v = entity?.data?.attributes?.[ECOM_ATTR]?.values?.[0]?.value;
+  return String(v ?? '').toLowerCase() === 'true' ? 'yes' : 'no';
+};
 
 // ── Init ──────────────────────────────────────────────────────────────────────
 
@@ -777,7 +790,7 @@ async function loadFromSyndigo() {
               filters: { typesCriterion: ['product'] },
               valueContexts: [{ source: 'internal', locale: 'en-US' }],
             },
-            fields: { attributes: ['thgproductname', 'thgbrandname', 'variantoptions'] },
+            fields: { attributes: ['thgproductname', 'thgbrandname', 'variantoptions', ECOM_ATTR] },
             sort: { attributes: [{ thgproductid: '_ASC' }] },
             options: { maxRecords: SYNDIGO_PAGE, from },
           },
@@ -814,6 +827,7 @@ async function loadFromSyndigo() {
         entityUuid:  entity.id,
         productName: entity?.data?.attributes?.thgproductname?.values?.[0]?.value || '',
         brand:       entity?.data?.attributes?.thgbrandname?.values?.[0]?.value   || '',
+        publishToEcom: ecomFlag(entity),
         variantOpts: variantOpts.length ? variantOpts : (p.variantOpts || []),
         shopifyGid:  p.shopifyGid  || '',
         lastResult:  p.lastResult  || '',
@@ -1105,7 +1119,7 @@ async function deleteOrphanCs() {
 async function publishSelected() {
   if (running) return;
 
-  const toPublish = getFiltered().filter(p => selectedIds.has(p.entityUuid));
+  let toPublish = getFiltered().filter(p => selectedIds.has(p.entityUuid));
   if (!toPublish.length) return;
 
   if (!cookie) { alert('Paste and save your session cookie first (required to publish to Shopify).'); return; }
@@ -1114,6 +1128,40 @@ async function publishSelected() {
   document.getElementById('btnPublish').disabled = true;
   document.getElementById('progressPanel').style.display = 'block';
   initBatchLog();
+
+  const stopBeforePublish = () => {
+    running = false;
+    document.getElementById('btnPublish').disabled = selectedIds.size === 0;
+    document.getElementById('progressPanel').style.display = 'none';
+  };
+
+  // Publish to Ecom gate: read the flag live from Syndigo (the synced column can be stale) and
+  // push only products where it is true. A blank flag counts as false.
+  if (ecomOnly) {
+    setProgress(0, 1, `Checking Publish to Ecom for ${toPublish.length} product${toPublish.length > 1 ? 's' : ''}…`);
+    try {
+      await refreshEcomFlags(toPublish);
+    } catch (e) {
+      stopBeforePublish();
+      alert(`Could not check Publish to Ecom in Syndigo, so nothing was published.\n\n${e}\n\nTry again, or turn off "Publish to Ecom = true only" to push regardless.`);
+      return;
+    }
+    renderTable();
+    const notEcom = toPublish.filter(p => p.publishToEcom !== 'yes');
+    if (notEcom.length) {
+      const eligible = toPublish.length - notEcom.length;
+      if (!eligible) {
+        stopBeforePublish();
+        alert(`None of the ${toPublish.length} selected product${toPublish.length > 1 ? 's have' : ' has'} Publish to Ecom = true, so nothing was published.\n\nTurn off "Publish to Ecom = true only" to push them anyway.`);
+        return;
+      }
+      if (!confirm(`${notEcom.length} of ${toPublish.length} selected products have Publish to Ecom = false and will be skipped.\n\nPublish the other ${eligible}?`)) {
+        stopBeforePublish();
+        return;
+      }
+      toPublish = toPublish.filter(p => p.publishToEcom === 'yes');
+    }
+  }
 
   // Verify current CS/GID state directly from Syndigo before deciding backfill vs. fresh create —
   // local csStatus/shopifyGid can be stale, and firing a create job for a product that already
@@ -1336,6 +1384,41 @@ async function publishSelected() {
       alert(`Publish failed for all ${fireAttempts} batch${fireAttempts > 1 ? 'es' : ''} due to a network error or timeout — Syndigo never returned a response in time.\n\nThis looks like a connectivity issue (your connection, the Worker, or Syndigo itself being slow/unreachable), not a permissions problem. Check your connection and try again.`);
     }
   }
+}
+
+// Reads Publish to Ecom from Syndigo for these products and updates p.publishToEcom.
+// A product Syndigo doesn't return (e.g. deleted) is treated as not published. Throws on any failure.
+async function refreshEcomFlags(list) {
+  const ids = list.map(p => p.entityUuid).filter(Boolean);
+  const CHUNK = 200;
+  const chunks = [];
+  for (let i = 0; i < ids.length; i += CHUNK) chunks.push(ids.slice(i, i + CHUNK));
+  const flags = new Map();
+  await Promise.all(chunks.map(async (chunk) => {
+    const resp = await fetchWithTimeout(`${API}/entities`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'x-kv-secret': kvSecret },
+      body: JSON.stringify({
+        _env: currentEnv,
+        params: {
+          query: {
+            ids: chunk,
+            filters: { typesCriterion: ['product'] },
+            valueContexts: [{ source: 'internal', locale: 'en-US' }],
+          },
+          fields: { attributes: [ECOM_ATTR] },
+          options: { maxRecords: CHUNK },
+        },
+      }),
+    });
+    if (resp.status === 401) throw new Error('The KV secret was rejected.');
+    if (!resp.ok) throw new Error(`Publish to Ecom lookup failed: HTTP ${resp.status}`);
+    const data = await resp.json();
+    if (data?.response?.status && data.response.status !== 'success') {
+      throw new Error(`Publish to Ecom lookup failed: Syndigo returned "${data.response.status}"`);
+    }
+    for (const e of data?.response?.entities || []) flags.set(e.id, ecomFlag(e));
+  }));
+  for (const p of list) p.publishToEcom = flags.get(p.entityUuid) || 'no';
 }
 
 async function pollTask(taskId, onWait) {
@@ -1583,7 +1666,7 @@ function renderTable() {
     pinBtn.className = pinSelected ? 'btn-primary' : '';
     pinBtn.textContent = `↑ Selected first (${selectedIds.size})`;
   }
-  const cols     = [null,'internalId','productName','brand','entityUuid','shopifyGid','csStatus','lastUpdated','lastResult',null];
+  const cols     = [null,'internalId','productName','brand','publishToEcom','entityUuid','shopifyGid','csStatus','lastUpdated','lastResult',null];
 
   document.querySelectorAll('thead th').forEach((th, i) => {
     th.classList.remove('sort-asc','sort-desc');
@@ -1591,7 +1674,7 @@ function renderTable() {
   });
 
   if (!filtered.length) {
-    tbody.innerHTML = `<tr><td colspan="10"><div class="empty-state">
+    tbody.innerHTML = `<tr><td colspan="11"><div class="empty-state">
       <h3>${products.length ? 'No products match this filter' : 'No products loaded'}</h3>
       ${products.length ? '' : '<p>Use ↑ Import → Sync products from Syndigo to get started</p>'}
     </div></td></tr>`;
@@ -1615,6 +1698,7 @@ function renderTable() {
         : `<strong>${esc(p.internalId || '—')}</strong>`}</td>
       <td><span style="display:inline-flex;align-items:center">${expandBtn}<span class="trunc-wide" title="${esc(p.productName)}">${esc(p.productName || '—')}</span></span></td>
       <td style="color:#888;font-size:11px">${esc(p.brand || '—')}</td>
+      <td>${ecomBadge(p.publishToEcom)}</td>
       <td class="mono" title="${esc(p.entityUuid)}" style="cursor:text;user-select:all;max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(uuidSh)}</td>
       <td class="mono">${p.shopifyGid && shopifyStore
         ? `<a href="https://admin.shopify.com/store/${esc(shopifyStore)}/products/${p.shopifyGid.replace('gid://shopify/Product/','')}" target="_blank" style="color:#A100FF;text-decoration:none" title="${esc(p.shopifyGid)}">${esc(gidNum)}</a>`
@@ -1642,10 +1726,10 @@ function updateRowResultCells(entityUuid) {
   const tr = document.querySelector(`tr[data-uuid="${entityUuid}"]`);
   if (!p || !tr) return;
   const cells = tr.children;
-  if (cells.length < 10) return;
-  cells[8].innerHTML = resultBadge(p.lastResult);
-  cells[9].title = p.error || '';
-  cells[9].textContent = trunc(p.error, 70);
+  if (cells.length < 11) return;
+  cells[9].innerHTML = resultBadge(p.lastResult);
+  cells[10].title = p.error || '';
+  cells[10].textContent = trunc(p.error, 70);
 }
 
 function rowClick(e, uuid) {
@@ -1823,7 +1907,7 @@ function skuSubrowHtml(p) {
       }
     }
   }
-  return `<tr class="sku-subrow"><td colspan="10"><div class="sku-subpanel">${content}</div></td></tr>`;
+  return `<tr class="sku-subrow"><td colspan="11"><div class="sku-subpanel">${content}</div></td></tr>`;
 }
 
 function csBadge(s) {
@@ -1831,6 +1915,12 @@ function csBadge(s) {
                 none:['bg-none','No CS'], error:['bg-error','Error'], unknown:['bg-unknown','Unknown'] };
   const [cls, label] = map[s] || ['bg-unknown', s || '—'];
   return `<span class="badge ${cls}">${label}</span>`;
+}
+
+function ecomBadge(v) {
+  if (v === 'yes') return '<span class="badge bg-success">Yes</span>';
+  if (v === 'no')  return '<span class="badge bg-none">No</span>';
+  return '<span style="color:#ccc" title="Not synced yet — run Sync products from Syndigo">—</span>';
 }
 
 function resultBadge(r) {
@@ -1972,8 +2062,8 @@ function exportData() {
 }
 
 function exportCSV() {
-  const headers = ['Internal Product ID','Product Name','Brand','Syndigo Entity UUID','Shopify Product ID','CS Status','Last Updated','Last Result','Error'];
-  const rows    = products.map(p => [p.internalId, p.productName, p.brand, p.entityUuid, p.shopifyGid, p.csStatus, p.lastUpdated, p.lastResult, p.error]);
+  const headers = ['Internal Product ID','Product Name','Brand','Publish to Ecom','Syndigo Entity UUID','Shopify Product ID','CS Status','Last Updated','Last Result','Error'];
+  const rows    = products.map(p => [p.internalId, p.productName, p.brand, p.publishToEcom, p.entityUuid, p.shopifyGid, p.csStatus, p.lastUpdated, p.lastResult, p.error]);
   const csv     = [headers, ...rows].map(r => r.map(c => `"${String(c||'').replace(/"/g,'""')}"`).join(',')).join('\n');
   const a       = Object.assign(document.createElement('a'), {
     href: URL.createObjectURL(new Blob([csv], { type: 'text/csv' })),
@@ -1983,8 +2073,8 @@ function exportCSV() {
 }
 
 function exportXLSX() {
-  const headers = ['Internal Product ID','Product Name','Brand','Syndigo Entity UUID','Shopify Product ID','CS Status','Last Updated','Last Result','Error'];
-  const rows    = products.map(p => [p.internalId, p.productName, p.brand, p.entityUuid, p.shopifyGid, p.csStatus, formatDate(p.lastUpdated), p.lastResult, p.error]);
+  const headers = ['Internal Product ID','Product Name','Brand','Publish to Ecom','Syndigo Entity UUID','Shopify Product ID','CS Status','Last Updated','Last Result','Error'];
+  const rows    = products.map(p => [p.internalId, p.productName, p.brand, p.publishToEcom, p.entityUuid, p.shopifyGid, p.csStatus, formatDate(p.lastUpdated), p.lastResult, p.error]);
   const ws      = XLSX.utils.aoa_to_sheet([headers, ...rows]);
   const wb      = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'Connector Status');
