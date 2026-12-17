@@ -151,7 +151,7 @@
 
 <header>
   <h1>Syndigo Connector Dashboard</h1>
-  <span style="font-size:10px;font-weight:600;color:#666;letter-spacing:0.08em">v2.13.3</span>
+  <span style="font-size:10px;font-weight:600;color:#666;letter-spacing:0.08em">v2.13.4</span>
   <div class="env-toggle">
     <button class="env-btn active-nonprod" id="envProd" onclick="setEnv('prod')">PROD</button>
     <button class="env-btn active-nonprod" id="envNonprod" onclick="setEnv('nonprod')">NONPROD</button>
@@ -865,7 +865,7 @@ async function loadConnectorStates(scopeProducts) {
 
     const allObjects = (await Promise.all(chunks.map(async (chunk) => {
       const { items } = await fetchAllPages(async (from) => {
-        const resp = await fetch(`${API}/connectorstates`, {
+        const resp = await fetchWithTimeout(`${API}/connectorstates`, {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             _env: currentEnv,
@@ -904,7 +904,7 @@ async function loadConnectorStates(scopeProducts) {
     const idChunks = [];
     for (let i = 0; i < missingIds.length; i += ID_CHUNK) idChunks.push(missingIds.slice(i, i + ID_CHUNK));
     const byIdObjects = (await Promise.all(idChunks.map(async (ids) => {
-      const resp = await fetch(`${API}/connectorstates`, {
+      const resp = await fetchWithTimeout(`${API}/connectorstates`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           _env: currentEnv,
@@ -933,7 +933,7 @@ async function loadConnectorStates(scopeProducts) {
     const gidChunks = [];
     for (let i = 0; i < gidsToFind.length; i += ID_CHUNK) gidChunks.push(gidsToFind.slice(i, i + ID_CHUNK));
     const byGidObjects = (await Promise.all(gidChunks.map(async (gids) => {
-      const resp = await fetch(`${API}/connectorstates`, {
+      const resp = await fetchWithTimeout(`${API}/connectorstates`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           _env: currentEnv,
@@ -2088,6 +2088,21 @@ function formatDate(s) {
   return isNaN(d) ? s : d.toLocaleString();
 }
 function sleep(ms)   { return new Promise(r => setTimeout(r, ms)); }
+
+// A hung Worker/Syndigo call must fail, not freeze the publish verify step.
+const CS_FETCH_TIMEOUT_MS = 60000;
+async function fetchWithTimeout(url, opts = {}, ms = CS_FETCH_TIMEOUT_MS) {
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), ms);
+  try {
+    return await fetch(url, { ...opts, signal: abort.signal });
+  } catch (e) {
+    if (e.name === 'AbortError') throw new Error(`No response from ${url.replace(API, '')} after ${ms / 1000} s`);
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 // Deterministic UUID v5 derived from entityId + channel, so backfill always targets the same
 // connectorstate id for a given entity. If the "does a CS exist" check ever false-negatives and
